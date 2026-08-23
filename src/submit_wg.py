@@ -100,6 +100,26 @@ def wait_for(driver, by, value, timeout=15):
         return None
 
 
+def click_visible_button(driver, text, timeout=10):
+    """
+    Find and click the first visible <button> with exactly this text.
+
+    wg-gesucht's login modal buttons (e.g. "Weiter", "Einloggen") have no
+    id/name attributes, so they have to be matched by visible text instead.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        candidates = [
+            b for b in driver.find_elements(By.TAG_NAME, "button")
+            if b.text.strip() == text and b.is_displayed()
+        ]
+        if candidates:
+            human_move_and_click(driver, candidates[0])
+            return True
+        time.sleep(0.3)
+    return False
+
+
 def solve_captcha_if_present(driver):
     """
     Detect a *visible* reCAPTCHA / hCaptcha and pause for manual solving.
@@ -158,6 +178,12 @@ def create_driver():
     options.add_argument("--disable-extensions")
     options.add_argument("--lang=de-DE")
     options.add_argument("--window-size=1280,900")
+    # If the process is ever killed uncleanly (e.g. a hung/forcibly-stopped run),
+    # Chrome marks the persistent profile as crashed and shows a "Restore pages?"
+    # native bubble on the next launch — this isn't part of the page DOM, so
+    # Selenium can't dismiss it, and it just sits there looking stuck. Suppress it.
+    options.add_argument("--disable-session-crashed-bubble")
+    options.add_argument("--disable-infobars")
 
     # Use a persistent profile so login session/cookies are saved between runs.
     # Stored separately from the user's regular Chrome (no conflict).
@@ -302,18 +328,25 @@ def init_driver_and_login():
                 human_move_and_click(driver, konto_btns[0])
                 random_sleep(1, 2)
 
-                email_field = wait_for(driver, By.ID, "login_email_username", timeout=8)
+                # Step 1: email-only screen (WG-Gesucht's newer 2-step login modal)
+                email_field = wait_for(driver, By.ID, "pre_session_email", timeout=8)
                 if email_field:
                     human_type(email_field, WG_EMAIL)
                     random_sleep(0.5, 1.2)
-                    pwd_field = driver.find_element(By.ID, "login_password")
-                    human_type(pwd_field, WG_PASSWORD)
-                    random_sleep(0.5, 1.5)
-                    login_btn = driver.find_element(By.ID, "login_submit")
-                    human_move_and_click(driver, login_btn)
-                    random_sleep(3, 5)   # wait for redirect after login
-                    solve_captcha_if_present(driver)
-                    print("  🔑 Logged in successfully.")
+                    if click_visible_button(driver, "Weiter", timeout=8):
+                        # Step 2: password screen, revealed after email is accepted
+                        pwd_field = wait_for(driver, By.ID, "login_password", timeout=8)
+                        if pwd_field:
+                            human_type(pwd_field, WG_PASSWORD)
+                            random_sleep(0.5, 1.5)
+                            click_visible_button(driver, "Einloggen", timeout=8)
+                            random_sleep(3, 5)   # wait for redirect after login
+                            solve_captcha_if_present(driver)
+                            print("  🔑 Logged in successfully.")
+                        else:
+                            print("  ⚠️ Password field not shown after email step.")
+                    else:
+                        print("  ⚠️ 'Weiter' button not found after entering email.")
                 else:
                     print("  ⚠️ Login form not found after clicking 'Mein Konto'.")
             else:
@@ -363,23 +396,12 @@ def submit_app(driver, ref):
         solve_captcha_if_present(driver)
 
         # ── 5. Security/safety tips modal (Wichtige Sicherheitstipps) ────────
-        # Try by ID first, then by button text (wg-gesucht shows this on first contact)
-        try:
-            se_btn = driver.find_element(By.ID, "sicherheit_bestaetigung")
-            human_move_and_click(driver, se_btn)
+        # The button's id has changed before (sicherheit_bestaetigung ->
+        # sec_advice_submit_button) — match on visible text instead of id so
+        # this doesn't silently break again on the next WG-Gesucht redesign.
+        if click_visible_button(driver, "Ich habe die Sicherheitstipps gelesen", timeout=5):
             random_sleep(1, 2)
-            print("  🔒 Security confirmation clicked (by ID).")
-        except NoSuchElementException:
-            try:
-                se_btn = driver.find_element(
-                    By.XPATH,
-                    "//button[contains(.,'Sicherheitstipps gelesen') or contains(.,'Ich habe die Sicherheitstipps')]"
-                )
-                human_move_and_click(driver, se_btn)
-                random_sleep(1, 2)
-                print("  🔒 Security tips modal dismissed.")
-            except NoSuchElementException:
-                pass
+            print("  🔒 Security tips modal dismissed.")
 
         # ── 6. Skip if already messaged ──────────────────────────────────────
         try:
