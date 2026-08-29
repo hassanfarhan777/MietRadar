@@ -8,6 +8,7 @@ import traceback
 from dotenv import load_dotenv
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.keys import Keys
 from selenium.common.exceptions import NoSuchElementException, TimeoutException
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -382,7 +383,7 @@ def submit_app(driver, ref):
         # Skip known commercial agencies / booking platforms
         if poster_name.lower() in ["housinganywhere", "uniplaces", "spotahome", "medici", "spacest"]:
             print(f"  ⏭  Skipping commercial agency/partner ad: {poster_name}")
-            return
+            return False
 
         # ── 4. Navigate to the message-sending page ──────────────────────────
         # URL format: /nachricht-senden/<full-listing-slug>
@@ -496,6 +497,23 @@ def submit_app(driver, ref):
                 message = template.replace(" {name}", "").replace("{name}", "")
 
         print(f"  📝 Addressing message to: {poster_name or '(unknown name)'}")
+
+        # Guarantee an empty field before typing — WG-Gesucht can restore a
+        # leftover draft in this textarea (e.g. from a prior interrupted run),
+        # and .clear() alone doesn't reliably reset it on this Angular-driven
+        # form. Select-all + delete first, then verify it's actually empty —
+        # typing on top of unnoticed leftover text produces a garbled,
+        # duplicated message that still gets sent for real.
+        text_area.click()
+        random_sleep(0.2, 0.4)
+        text_area.send_keys(Keys.COMMAND, "a")
+        text_area.send_keys(Keys.DELETE)
+        text_area.clear()
+        random_sleep(0.2, 0.4)
+        if text_area.get_attribute("value").strip():
+            print("  ⚠️  Textarea still had content after clearing — aborting send to avoid a garbled message.")
+            return False
+
         # Type it out like a human would, but paced to take ~25s regardless of
         # message length (a fixed per-char delay would take 2+ minutes on long
         # messages, which is unnecessarily slow).
@@ -511,12 +529,33 @@ def submit_app(driver, ref):
             )
             human_move_and_click(driver, submit_btn)
             random_sleep(2, 3)
-            print("  ✅ Message sent successfully!")
+
+            # A click not throwing an exception doesn't mean WG-Gesucht actually
+            # accepted the message. This is an Angular SPA that doesn't fully
+            # reset DOM state between actions — a blanket page-wide search for
+            # "erfolgreich kontaktiert" can false-positive on a banner left
+            # over from an earlier, unrelated successful contact still
+            # lingering in memory. Require the specific poster's name right
+            # next to it, matching the exact pattern WG-Gesucht actually shows
+            # ("<Name> wurde erfolgreich kontaktiert!").
+            success_pattern = f"{poster_name} wurde erfolgreich kontaktiert"
+            if poster_name and success_pattern in driver.page_source:
+                print("  ✅ Message sent successfully!")
+                return True
+            elif "temporär nicht verfügbar" in driver.page_source:
+                print(f"  ❌ WG-Gesucht reported a temporary service error — message NOT sent. Current URL: {driver.current_url}")
+                return False
+            else:
+                print(f"  ❌ Send click completed but no confirmation banner found for '{poster_name}' — message was NOT confirmed sent. Current URL: {driver.current_url}")
+                return False
         except NoSuchElementException:
             print("  ❌ Submit button not found!")
+            return False
 
     except FileNotFoundError:
         print("  ❌ message.txt not found!")
+        return False
     except Exception as e:
         print(f"  ❌ Unexpected error: {e}")
         print("".join(traceback.TracebackException.from_exception(e).format()))
+        return False
